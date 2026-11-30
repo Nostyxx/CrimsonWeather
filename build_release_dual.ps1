@@ -62,6 +62,10 @@ function Invoke-SanitizedMSBuild {
         [string]$Arguments
     )
 
+    if ($script:CW_MSBUILD_TOOLSET) {
+        $Arguments += " /p:PlatformToolset=$($script:CW_MSBUILD_TOOLSET)"
+    }
+
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $msbuild
     $psi.Arguments = $Arguments

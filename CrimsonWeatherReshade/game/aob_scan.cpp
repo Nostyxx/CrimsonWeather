@@ -498,12 +498,19 @@ static bool DiscoverGameClockLayout(uintptr_t getter) {
             code[i + 10] == 0x04 && code[i + 11] == 0x0A) {
             g_gameClockTlsFlagOffset = *reinterpret_cast<const uint32_t*>(code + i + 1);
         }
+        if (!g_gameClockFieldEnabledOffset && i + 7 <= sizeof(code) &&
+            code[i] == 0x80 && code[i + 1] == 0xBB && code[i + 6] == 0x00) {
+            // 1.0.0.3840: cmp byte ptr [rbx+disp32],0 (the enabled byte moved to +0x154).
+            g_gameClockFieldEnabledOffset = *reinterpret_cast<const uint32_t*>(code + i + 2);
+        }
         if (!g_gameClockFieldEnabledOffset &&
             code[i] == 0x80 && code[i + 1] == 0x78 && code[i + 3] == 0x00) {
             g_gameClockFieldEnabledOffset = code[i + 2];
         }
         if (!g_gameClockFieldStorageOffset && i + 5 <= sizeof(code) &&
-            code[i] == 0xC5 && code[i + 1] == 0xFC && code[i + 2] == 0x10 && code[i + 3] == 0x40) {
+            code[i] == 0xC5 && code[i + 1] == 0xFC && code[i + 2] == 0x10 &&
+            (code[i + 3] == 0x40 || code[i + 3] == 0x41)) {
+            // 1.0.0.3840: the 32-byte snapshot copy reads [rcx+disp8] (was rax); storage +0x50.
             g_gameClockFieldStorageOffset = code[i + 4];
         }
         if (snapshotCount < 2 &&
@@ -2518,6 +2525,16 @@ bool RunAOBScan(){
             "48 89 5C 24 08 48 89 74 24 18 55 57 41 54 41 56 41 57 "
             "48 8D AC 24 80 FD FF FF 48 81 EC 80 03 00 00 "
             "41 0F B7 F8 0F B7 DA 4C 8B F9 44 8B E3 41 BE FF FF 00 00"
+        );
+    }
+    if (!addrMinimapRegionLabels) {
+        // 1.0.0.3840 (2.06.00): area/sub-area ids arrive in ebx/edi and the
+        // 0xFFFF sentinel is in r12d; the two compares are reordered.
+        addrMinimapRegionLabels = ScanModule(
+            "48 89 5C 24 08 48 89 74 24 18 55 57 41 54 41 56 41 57 "
+            "48 8D AC 24 80 FD FF FF 48 81 EC 80 03 00 00 "
+            "41 0F B7 D8 0F B7 FA 4C 8B F9 41 BC FF FF 00 00 "
+            "41 3B FC 0F 85 ?? ?? ?? ?? 66 41 3B DC 0F 85 ?? ?? ?? ??"
         );
     }
     uintptr_t addrMinimapGameTimeUpdate = ScanModule(

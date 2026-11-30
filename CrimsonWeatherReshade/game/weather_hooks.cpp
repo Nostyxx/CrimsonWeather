@@ -115,16 +115,20 @@ static ResolvedEnv ResolveTickEnvCurrentBuild() {
         }
 
         const ptrdiff_t particleManagerOffset = g_envWeatherStateOffset + sizeof(long long);
-        if (!IsReadableTickPtr(static_cast<uintptr_t>(r.entity + g_envWeatherStateOffset), sizeof(long long)) ||
-            !IsReadableTickPtr(static_cast<uintptr_t>(r.entity + particleManagerOffset), sizeof(long long))) {
+        if (!IsReadableTickPtr(static_cast<uintptr_t>(r.entity + g_envWeatherStateOffset), sizeof(long long))) {
             return r;
         }
 
         r.weatherState = *reinterpret_cast<long long*>(r.entity + g_envWeatherStateOffset);
-        r.particleMgr = *reinterpret_cast<long long*>(r.entity + particleManagerOffset);
-        if (!r.weatherState || !IsReadableTickPtr(static_cast<uintptr_t>(r.weatherState),
-                                                  g_weatherNodeContainerOffset + sizeof(long long))) {
-            return r;
+        // 1.0.0.3840: the native WeatherTick reads the particle manager at
+        // [entity+0xF70]. Keep +0xEE8 as the pre-2.06 fallback.
+        r.particleMgr = 0;
+        if (IsReadableTickPtr(static_cast<uintptr_t>(r.entity) + 0xF70, sizeof(long long))) {
+            r.particleMgr = *reinterpret_cast<long long*>(r.entity + 0xF70);
+        }
+        if (!r.particleMgr &&
+            IsReadableTickPtr(static_cast<uintptr_t>(r.entity + particleManagerOffset), sizeof(long long))) {
+            r.particleMgr = *reinterpret_cast<long long*>(r.entity + particleManagerOffset);
         }
         if (r.particleMgr && !IsReadableTickPtr(static_cast<uintptr_t>(r.particleMgr), 0x20)) {
             r.particleMgr = 0;
@@ -493,6 +497,28 @@ static std::atomic<int> g_rainTableLastMode{ static_cast<int>(RainTableMode::Nat
 static std::atomic<DWORD64> g_rainTableLastStatsTick{ 0 };
 static std::atomic<DWORD64> g_rainTableLastInvalidLogTick{ 0 };
 static std::atomic<bool> g_rainTableCaptured{ false };
+static std::atomic<float*> g_cachedRainField{ nullptr };
+static std::atomic<float> g_cachedRainValue{ 0.0f };
+static std::atomic<bool> g_cachedRainWrite{ false };
+
+// ProcessRainState (inside the native WeatherTick, before the compositor caller) starts
+// the native rain sound from the weather table. The table overrides are normally written
+// after the compositor caller, so the sound path never sees them. Re-apply the cached
+// value before calling the original tick so the sound sees the same value as the visuals.
+static void ApplyCachedRainTableField() {
+    if (!g_modEnabled.load(std::memory_order_relaxed) ||
+        !g_cachedRainWrite.load(std::memory_order_relaxed)) {
+        return;
+    }
+    float* field = g_cachedRainField.load(std::memory_order_relaxed);
+    if (!field) return;
+    const float value = g_cachedRainValue.load(std::memory_order_relaxed);
+    __try {
+        *field = value;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_cachedRainField.store(nullptr, std::memory_order_relaxed);
+    }
+}
 static std::atomic<uint64_t> g_snowTableWrites{ 0 };
 static std::atomic<uint64_t> g_snowTableChanges{ 0 };
 static std::atomic<int> g_snowTableLastMode{ static_cast<int>(SnowTableMode::Native) };
@@ -828,6 +854,8 @@ long long __fastcall Hooked_WeatherCompose(long long weatherState, float dt) {
     const WindTableMode windMode = DesiredWindTableValue(desiredWindMultiplier);
     ComposedWeatherFields fields{};
     if (!ResolveComposedWeatherFields(weatherState, fields)) {
+        g_cachedRainField.store(nullptr, std::memory_order_relaxed);
+        g_cachedRainWrite.store(false, std::memory_order_relaxed);
         g_rainTableInvalidLayout.fetch_add(1, std::memory_order_relaxed);
         const DWORD64 now = GetTickCount64();
         DWORD64 last = g_rainTableLastInvalidLogTick.load(std::memory_order_relaxed);
@@ -839,6 +867,15 @@ long long __fastcall Hooked_WeatherCompose(long long weatherState, float dt) {
                 static_cast<unsigned long long>(g_rainTableInvalidLayout.load(std::memory_order_relaxed)));
         }
         return result;
+    }
+
+    if (IsWritableTableField(reinterpret_cast<uintptr_t>(fields.rain))) {
+        g_cachedRainField.store(fields.rain, std::memory_order_relaxed);
+        g_cachedRainValue.store(desiredRain, std::memory_order_relaxed);
+        g_cachedRainWrite.store(rainMode != RainTableMode::Native, std::memory_order_relaxed);
+    } else {
+        g_cachedRainField.store(nullptr, std::memory_order_relaxed);
+        g_cachedRainWrite.store(false, std::memory_order_relaxed);
     }
 
     ApplyAtmosphereTableOverrides(fields.atmosphereNode);
@@ -2238,6 +2275,7 @@ float RequestedGameClockScale(const GameClockCalendar& cal) {
 }
 
 bool CommitVirtualGameClockToNative(unsigned char* source,
+                                    uintptr_t storage,
                                     long long outTime,
                                     const GameClockCalendar& nativeCal,
                                     const GameClockCalendar& targetCal) {
@@ -2265,14 +2303,24 @@ bool CommitVirtualGameClockToNative(unsigned char* source,
         g_pGameTimeSetter(static_cast<long long>(manager),
             reinterpret_cast<long long>(committedClock), 1, 0, 0, 0);
         WriteGameClockCalendarStruct(outTime, targetCal);
+        // The getter that triggered this commit may belong to a player/entity source,
+        // not the manager source. Commit into that source's storage too, otherwise the
+        // HUD keeps reading the old time and jumps back after the toggle.
+        if (storage) {
+            WriteGameClockCalendarStruct(static_cast<long long>(storage), targetCal);
+        }
+        if (g_addrGameClockSnapshotPrimary && storage != g_addrGameClockSnapshotPrimary) {
+            WriteGameClockCalendarStruct(g_addrGameClockSnapshotPrimary, targetCal);
+        }
 
         unsigned char* managerSource = nullptr;
         const auto sourceHolder = *reinterpret_cast<unsigned char***>(manager + 0x20);
         if (sourceHolder) {
             managerSource = *sourceHolder;
         }
-        Log("[real-time] native-commit manager=%p source=%p managerSource=%p native=day %d %02d:%02d:%02d.%03d target=day %d %02d:%02d:%02d.%03d rate=%u timestamp=%lld\n",
+        Log("[real-time] native-commit manager=%p source=%p managerSource=%p storage=%p native=day %d %02d:%02d:%02d.%03d target=day %d %02d:%02d:%02d.%03d rate=%u timestamp=%lld\n",
             reinterpret_cast<void*>(manager), source, managerSource,
+            reinterpret_cast<void*>(storage),
             nativeCal.day, nativeCal.hour, nativeCal.minute, nativeCal.second, nativeCal.millisecond,
             targetCal.day, targetCal.hour, targetCal.minute, targetCal.second, targetCal.millisecond,
             static_cast<unsigned>(nativeRate ? nativeRate : kNativeGameClockRate), timestamp);
@@ -2440,7 +2488,7 @@ bool ApplyVirtualGameClockController(unsigned char* source,
     }
     ReleaseSRWLockExclusive(&g_snapshotClockController.lock);
     if (commitOnExit) {
-        if (CommitVirtualGameClockToNative(source, outTime, commitNativeCal, commitTargetCal)) {
+        if (CommitVirtualGameClockToNative(source, storage, outTime, commitNativeCal, commitTargetCal)) {
             nativeCal = commitTargetCal;
             modified = true;
             Log("[real-time] controller deactivated; virtual clock committed to native storage\n");
@@ -2903,6 +2951,7 @@ static bool WeatherTickShouldRunService(float dt, bool forceNow, float& outServi
 
 // Hooked weather tick.
 void __fastcall Hooked_WeatherTick(long long self, float dt) {
+    ApplyCachedRainTableField();
     const bool resetStopNow = g_resetStopRequested.exchange(false);
     const bool modSuspendNow = g_modSuspendRequested.exchange(false);
     const bool modEnabled = g_modEnabled.load();

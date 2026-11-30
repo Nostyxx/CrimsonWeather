@@ -54,7 +54,7 @@ ResolvedEnv ResolveEnv() {
         }
 
         r.entity = getEntity(envMgr);
-        if (!r.entity || !IsReadablePointer(static_cast<uintptr_t>(r.entity), 0xEF0)) {
+        if (!r.entity || !IsReadablePointer(static_cast<uintptr_t>(r.entity), 0xF80)) {
             return r;
         }
 
@@ -78,12 +78,13 @@ ResolvedEnv ResolveEnv() {
             r.windNode = 0;
         }
 
-        r.particleMgr = *reinterpret_cast<long long*>(r.entity + 0xEE8);
-        if (r.particleMgr && !IsReadablePointer(static_cast<uintptr_t>(r.particleMgr), 0x20)) {
-            r.particleMgr = 0;
+        // 1.0.0.3840: the native WeatherTick uses [entity+0xF70] for SetIntensity.
+        r.particleMgr = 0;
+        if (IsReadablePointer(static_cast<uintptr_t>(r.entity) + 0xF70, sizeof(long long))) {
+            r.particleMgr = *reinterpret_cast<long long*>(r.entity + 0xF70);
         }
         if (!r.particleMgr) {
-            r.particleMgr = *reinterpret_cast<long long*>(r.entity + 0xEE0);
+            r.particleMgr = *reinterpret_cast<long long*>(r.entity + 0xEE8);
         }
         if (r.particleMgr && !IsReadablePointer(static_cast<uintptr_t>(r.particleMgr), 0x20)) {
             r.particleMgr = 0;
